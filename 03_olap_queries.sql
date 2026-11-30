@@ -77,3 +77,58 @@ SELECT COALESCE(atc3, 'TOTAL') AS atc3, atc3_label,
        ROUND(reimbursed / NULLIF(boxes, 0), 2) AS cost_per_box
 FROM agg
 ORDER BY agg.atc3 NULLS LAST, (agg.atc5 IS NULL), reimbursed DESC;
+
+-- Q4 - KPI 1 (+ K5 volume/price split): total reimbursed spending per year, overall and by ATC3,
+--      with year-over-year growth of spending, boxes and cost per box (time intelligence)
+WITH y AS (
+  SELECT t.year, COALESCE(d.atc3, 'ALL') AS atc3,
+         SUM(f.amount_reimbursed) AS reimbursed,
+         SUM(f.boxes)             AS boxes
+  FROM gold.fact_drug_dispensing f
+  JOIN gold.dim_time t ON t.time_key = f.time_key
+  JOIN gold.dim_drug d ON d.drug_key = f.drug_key
+  GROUP BY t.year, ROLLUP (d.atc3)
+)
+SELECT atc3, year, reimbursed, boxes,
+       ROUND(reimbursed / NULLIF(boxes, 0), 2) AS cost_per_box,
+       ROUND(100.0 * (reimbursed / LAG(reimbursed) OVER w - 1), 2) AS spending_growth_pct,
+       ROUND(100.0 * (1.0 * boxes / LAG(boxes) OVER w - 1), 2)     AS volume_growth_pct
+FROM y
+WINDOW w AS (PARTITION BY atc3 ORDER BY year)
+ORDER BY (atc3 = 'ALL') DESC, atc3, year;
+
+-- Q5 - KPI 3: coverage rate (REM / BSE) by therapeutic class and age group, last release (slice + pivot)
+SELECT d.atc3, d.atc3_label,
+       ROUND(100.0 * SUM(f.amount_reimbursed) FILTER (WHERE a.age_code = 0)
+             / NULLIF(SUM(f.reimbursable_base) FILTER (WHERE a.age_code = 0), 0), 2)  AS "0-19",
+       ROUND(100.0 * SUM(f.amount_reimbursed) FILTER (WHERE a.age_code = 20)
+             / NULLIF(SUM(f.reimbursable_base) FILTER (WHERE a.age_code = 20), 0), 2) AS "20-59",
+       ROUND(100.0 * SUM(f.amount_reimbursed) FILTER (WHERE a.age_code = 60)
+             / NULLIF(SUM(f.reimbursable_base) FILTER (WHERE a.age_code = 60), 0), 2) AS "60+",
+       ROUND(100.0 * SUM(f.amount_reimbursed) / NULLIF(SUM(f.reimbursable_base), 0), 2) AS all_ages
+FROM gold.fact_drug_dispensing f
+JOIN gold.dim_time      t ON t.time_key = f.time_key
+JOIN gold.dim_drug      d ON d.drug_key = f.drug_key
+JOIN gold.dim_age_group a ON a.age_key  = f.age_key
+WHERE t.year = (SELECT MAX(year) FROM gold.dim_time)
+GROUP BY d.atc3, d.atc3_label
+ORDER BY d.atc3;
+
+-- Q6 - KPI 6: share of spending prescribed by salaried (hospital) prescribers,
+--      CUBE over prescriber sector x area, last release
+WITH c AS (
+  SELECT COALESCE(p.sector, 'ALL SECTORS') AS sector,
+         COALESCE(r.area, 'ALL AREAS')     AS area,
+         SUM(f.amount_reimbursed)          AS reimbursed
+  FROM gold.fact_drug_dispensing f
+  JOIN gold.dim_time       t ON t.time_key       = f.time_key
+  JOIN gold.dim_prescriber p ON p.prescriber_key = f.prescriber_key
+  JOIN gold.dim_region     r ON r.region_key     = f.region_key
+  WHERE t.year = (SELECT MAX(year) FROM gold.dim_time)
+  GROUP BY CUBE (p.sector, r.area)
+)
+SELECT area, sector, reimbursed,
+       ROUND(100.0 * reimbursed
+             / SUM(reimbursed) FILTER (WHERE sector = 'ALL SECTORS') OVER (PARTITION BY area), 2) AS share_of_area_pct
+FROM c
+ORDER BY (area = 'ALL AREAS'), area, (sector = 'ALL SECTORS'), reimbursed DESC;
